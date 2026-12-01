@@ -90,6 +90,16 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+    // The phone asks for messages it missed (called when the app opens)
+  if (req.method === 'GET' && url.pathname === '/pending') {
+    const uid = url.searchParams.get('uid');
+    if (!uid || uid.length > 128) return json(res, 400, { error: 'uid' });
+    const now = Date.now();
+    const list = (queue.get(uid) || []).filter(m => now - m.ts < QUEUE_TTL);
+    queue.delete(uid);
+    return json(res, 200, list);
+  }
+
   // The sender's app posts here
   if (req.method === 'POST' && url.pathname === '/send') {
     let body = '';
