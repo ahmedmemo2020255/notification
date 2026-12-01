@@ -22,9 +22,10 @@ const MAX_CONN_PER_USER = 3;
 const QUEUE_MAX = 100;
 const QUEUE_TTL = 7 * 24 * 3600 * 1000;
 
-const clients = new Map(); // uid -> Set(res)
-const queue = new Map();   // uid -> [{from,text,ts}]
-const tokens = new Map();  // uid -> fcmToken
+const clients = new Map();   // uid -> Set(res)
+const queue = new Map();     // uid -> [{from,text,ts}]
+const tokens = new Map();    // uid -> fcmToken
+const userNames = new Map(); // uid -> display name
 
 let cachedAccessToken = null;
 let tokenExpiresAt = 0;
@@ -79,7 +80,47 @@ async function getGoogleAccessToken() {
   return cachedAccessToken;
 }
 
-async function sendFcmNotification(uid, from, text) {
+async function resolveSenderName(from, explicitName) {
+  if (explicitName && String(explicitName).trim() !== '') {
+    return String(explicitName).trim();
+  }
+
+  const raw = (from === null || from === undefined) ? '' : String(from).trim();
+  if (!raw) return 'مستخدم';
+
+  if (userNames.has(raw)) {
+    return userNames.get(raw);
+  }
+
+  const supabaseUrl = process.env.SUPABASE_URL;
+  const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+
+  if (supabaseUrl && supabaseKey) {
+    try {
+      const endpoint = `${supabaseUrl}/rest/v1/profiles?select=name&id=eq.${encodeURIComponent(raw)}&limit=1`;
+      const r = await fetch(endpoint, {
+        headers: {
+          'apikey': supabaseKey,
+          'Authorization': `Bearer ${supabaseKey}`
+        }
+      });
+      if (r.ok) {
+        const rows = await r.json();
+        if (Array.isArray(rows) && rows.length > 0 && rows[0].name) {
+          const foundName = String(rows[0].name).trim();
+          userNames.set(raw, foundName);
+          return foundName;
+        }
+      }
+    } catch (e) {
+      console.error('Supabase name lookup error:', e.message);
+    }
+  }
+
+  return raw;
+}
+
+async function sendFcmNotification(uid, from, text, explicitName) {
   const fcmToken = tokens.get(uid);
   if (!fcmToken || !serviceAccount) return;
 
@@ -87,12 +128,8 @@ async function sendFcmNotification(uid, from, text) {
   const projectId = serviceAccount.project_id;
   const url = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
 
-  const safeFrom = (from === null || from === undefined || String(from).trim() === '')
-    ? 'مستخدم'
-    : String(from).trim();
-  const safeText = (text === null || text === undefined)
-    ? ''
-    : String(text);
+  const safeFrom = await resolveSenderName(from, explicitName);
+  const safeText = (text === null || text === undefined) ? '' : String(text);
 
   const title = `رسالة من ${safeFrom}`;
   const body = safeText || 'لديك رسالة جديدة';
@@ -132,12 +169,11 @@ async function sendFcmNotification(uid, from, text) {
   }
 }
 
-
 function write(res, m) {
   res.write('data: ' + JSON.stringify(m) + '\n\n');
 }
 
-function push(uid, m) {
+function push(uid, m, explicitName) {
   const set = clients.get(uid);
   const isOnline = !!(set && set.size);
 
@@ -149,8 +185,7 @@ function push(uid, m) {
     if (q.length > QUEUE_MAX) q.shift();
     queue.set(uid, q);
 
-    // ابعت إشعار FCM لما المستخدم مش متصل حالياً
-    sendFcmNotification(uid, m.from, m.text).catch(err => {
+    sendFcmNotification(uid, m.from, m.text, explicitName).catch(err => {
       console.error('FCM error:', err.message);
     });
   }
@@ -166,12 +201,36 @@ const server = http.createServer((req, res) => {
   console.log(req.method, url.pathname, url.searchParams.get('uid'),
     req.headers['x-key'] === SECRET ? 'KEY_OK' : 'BAD_KEY');
 
-  // public health check (for uptime monitors)
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
     return json(res, 200, { ok: true });
   }
 
   if (req.headers['x-key'] !== SECRET) return json(res, 401, { error: 'unauthorized' });
+
+  // Register sender display name for a uid
+  if (req.method === 'POST' && url.pathname === '/set-name') {
+    let body = '';
+    req.on('data', c => {
+      body += c;
+      if (body.length > 10000) req.destroy();
+    });
+    req.on('end', () => {
+      try {
+        const data = JSON.parse(body);
+        const uid = data.uid;
+        const name = data.name;
+        if (typeof uid !== 'string' || typeof name !== 'string' || !uid.trim() || !name.trim()) {
+          return json(res, 400, { error: 'bad body' });
+        }
+        userNames.set(uid.trim(), name.trim());
+        console.log('NAME REGISTERED for uid', uid.trim(), '->', name.trim());
+        json(res, 200, { ok: true });
+      } catch (e) {
+        json(res, 400, { error: 'bad json' });
+      }
+    });
+    return;
+  }
 
   // Register FCM token for a user
   if (req.method === 'POST' && url.pathname === '/register-token') {
@@ -259,11 +318,12 @@ const server = http.createServer((req, res) => {
       try {
         const data = JSON.parse(body);
         const to = data.to, from = data.from, text = data.text;
+        const explicitName = data.senderName || data.fromName || data.name || '';
         if (typeof to !== 'string' || typeof from !== 'string' || typeof text !== 'string' || !to || !from || !text) {
           return json(res, 400, { error: 'bad body' });
         }
         console.log('SEND from', from, 'to', to, 'online:', clients.has(to) ? clients.get(to).size : 0);
-        push(to, { from: from, text: text.slice(0, 500), ts: Date.now() });
+        push(to, { from: from, text: text.slice(0, 500), ts: Date.now() }, explicitName);
         json(res, 200, { ok: true });
       } catch (e) {
         json(res, 400, { error: 'bad json' });
