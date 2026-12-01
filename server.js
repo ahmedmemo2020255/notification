@@ -95,22 +95,17 @@ async function sendFcmNotification(uid, from, text) {
   const payload = {
     message: {
       token: String(fcmToken),
-      notification: {
-        title: String(title),
-        body: String(body)
-      },
+      // إرسال data فقط لتجنب بناء PendingIntent تلقائي داخل مكتبة FCM القديمة
       data: {
+        type: 'chat_message',
         sender: String(safeFrom),
         text: String(safeText),
         title: String(title),
-        body: String(body)
+        body: String(body),
+        channel_id: 'albarka_fcm_channel'
       },
       android: {
-        priority: 'high',
-        notification: {
-          channel_id: 'albarka_fcm_channel',
-          sound: 'default'
-        }
+        priority: 'high'
       }
     }
   };
@@ -131,6 +126,7 @@ async function sendFcmNotification(uid, from, text) {
     console.log('FCM sent to uid', uid, result.name || 'OK');
   }
 }
+
 
 
 function write(res, m) {
