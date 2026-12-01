@@ -87,19 +87,21 @@ async function sendFcmNotification(uid, from, text) {
   const projectId = serviceAccount.project_id;
   const url = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
 
-  const title = `رسالة من ${from}`;
-  const body = text;
+  const safeFrom = (from === null || from === undefined) ? 'مستخدم' : String(from);
+  const safeText = (text === null || text === undefined) ? '' : String(text);
+  const title = `رسالة من ${safeFrom}`;
+  const body = safeText || 'لديك رسالة جديدة';
 
   const payload = {
     message: {
-      token: fcmToken,
+      token: String(fcmToken),
       notification: {
-        title,
-        body
+        title: String(title),
+        body: String(body)
       },
       data: {
-        from: String(from),
-        text: String(text),
+        sender: String(safeFrom),
+        text: String(safeText),
         title: String(title),
         body: String(body)
       },
@@ -124,11 +126,12 @@ async function sendFcmNotification(uid, from, text) {
 
   const result = await resp.json();
   if (!resp.ok) {
-    console.error('FCM send error for uid', uid, result);
+    console.error('FCM send error for uid', uid, JSON.stringify(result));
   } else {
     console.log('FCM sent to uid', uid, result.name || 'OK');
   }
 }
+
 
 function write(res, m) {
   res.write('data: ' + JSON.stringify(m) + '\n\n');
