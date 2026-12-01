@@ -103,7 +103,6 @@ async function sendFcmNotification(uid, from, text) {
       data: {
         type: 'chat_message',
         sender: String(safeFrom),
-        from: String(safeFrom),
         sender_name: String(safeFrom),
         text: String(safeText),
         title: String(title),
