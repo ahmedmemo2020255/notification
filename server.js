@@ -100,6 +100,7 @@ const server = http.createServer((req, res) => {
         if (typeof to !== 'string' || typeof from !== 'string' || typeof text !== 'string' || !to || !from || !text) {
           return json(res, 400, { error: 'bad body' });
         }
+        console.log('SEND from', from, 'to', to, 'online:', clients.has(to) ? clients.get(to).size : 0);
         push(to, { from, text: text.slice(0, 500), ts: Date.now() });
         json(res, 200, { ok: true });
       } catch (e) {
