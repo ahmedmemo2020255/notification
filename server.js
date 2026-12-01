@@ -87,18 +87,24 @@ async function sendFcmNotification(uid, from, text) {
   const projectId = serviceAccount.project_id;
   const url = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
 
-  const safeFrom = (from === null || from === undefined) ? 'مستخدم' : String(from);
-  const safeText = (text === null || text === undefined) ? '' : String(text);
+  const safeFrom = (from === null || from === undefined || String(from).trim() === '')
+    ? 'مستخدم'
+    : String(from).trim();
+  const safeText = (text === null || text === undefined)
+    ? ''
+    : String(text);
+
   const title = `رسالة من ${safeFrom}`;
   const body = safeText || 'لديك رسالة جديدة';
 
   const payload = {
     message: {
       token: String(fcmToken),
-      // إرسال data فقط لتجنب بناء PendingIntent تلقائي داخل مكتبة FCM القديمة
       data: {
         type: 'chat_message',
         sender: String(safeFrom),
+        from: String(safeFrom),
+        sender_name: String(safeFrom),
         text: String(safeText),
         title: String(title),
         body: String(body),
@@ -123,10 +129,9 @@ async function sendFcmNotification(uid, from, text) {
   if (!resp.ok) {
     console.error('FCM send error for uid', uid, JSON.stringify(result));
   } else {
-    console.log('FCM sent to uid', uid, result.name || 'OK');
+    console.log('FCM sent to uid', uid, 'from:', safeFrom, result.name || 'OK');
   }
 }
-
 
 
 function write(res, m) {
