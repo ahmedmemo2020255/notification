@@ -1,5 +1,6 @@
-// Chat push server (SSE) - no dependencies. Needs Node.js 14+
+// Chat push server (SSE + FCM HTTP v1) - no external dependencies. Needs Node.js 18+
 const http = require('http');
+const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
 const SECRET = process.env.SECRET;
@@ -8,12 +9,126 @@ if (!SECRET || SECRET.length < 16) {
   process.exit(1);
 }
 
+let serviceAccount = null;
+if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+  try {
+    serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+  } catch (e) {
+    console.error('Invalid FIREBASE_SERVICE_ACCOUNT JSON:', e.message);
+  }
+}
+
 const MAX_CONN_PER_USER = 3;
 const QUEUE_MAX = 100;
 const QUEUE_TTL = 7 * 24 * 3600 * 1000;
 
 const clients = new Map(); // uid -> Set(res)
 const queue = new Map();   // uid -> [{from,text,ts}]
+const tokens = new Map();  // uid -> fcmToken
+
+let cachedAccessToken = null;
+let tokenExpiresAt = 0;
+
+function base64url(input) {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+async function getGoogleAccessToken() {
+  if (!serviceAccount) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (cachedAccessToken && nowSec < tokenExpiresAt - 60) {
+    return cachedAccessToken;
+  }
+
+  const header = base64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claim = base64url(JSON.stringify({
+    iss: serviceAccount.client_email,
+    scope: 'https://www.googleapis.com/auth/firebase.messaging',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: nowSec,
+    exp: nowSec + 3600
+  }));
+
+  const unsignedToken = `${header}.${claim}`;
+  const sign = crypto.createSign('RSA-SHA256');
+  sign.update(unsignedToken);
+  const signature = base64url(sign.sign(serviceAccount.private_key));
+  const jwt = `${unsignedToken}.${signature}`;
+
+  const params = new URLSearchParams();
+  params.append('grant_type', 'urn:ietf:params:oauth:grant-type:jwt-bearer');
+  params.append('assertion', jwt);
+
+  const resp = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString()
+  });
+
+  const data = await resp.json();
+  if (!resp.ok || !data.access_token) {
+    throw new Error('Failed to get OAuth token: ' + JSON.stringify(data));
+  }
+
+  cachedAccessToken = data.access_token;
+  tokenExpiresAt = nowSec + (data.expires_in || 3600);
+  return cachedAccessToken;
+}
+
+async function sendFcmNotification(uid, from, text) {
+  const fcmToken = tokens.get(uid);
+  if (!fcmToken || !serviceAccount) return;
+
+  const accessToken = await getGoogleAccessToken();
+  const projectId = serviceAccount.project_id;
+  const url = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
+
+  const title = `رسالة من ${from}`;
+  const body = text;
+
+  const payload = {
+    message: {
+      token: fcmToken,
+      notification: {
+        title,
+        body
+      },
+      data: {
+        from: String(from),
+        text: String(text),
+        title: String(title),
+        body: String(body)
+      },
+      android: {
+        priority: 'high',
+        notification: {
+          channel_id: 'albarka_fcm_channel',
+          sound: 'default'
+        }
+      }
+    }
+  };
+
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+
+  const result = await resp.json();
+  if (!resp.ok) {
+    console.error('FCM send error for uid', uid, result);
+  } else {
+    console.log('FCM sent to uid', uid, result.name || 'OK');
+  }
+}
 
 function write(res, m) {
   res.write('data: ' + JSON.stringify(m) + '\n\n');
@@ -21,14 +136,21 @@ function write(res, m) {
 
 function push(uid, m) {
   const set = clients.get(uid);
-  if (set && set.size) {
+  const isOnline = !!(set && set.size);
+
+  if (isOnline) {
     set.forEach(r => write(r, m));
-    return;
+  } else {
+    const q = queue.get(uid) || [];
+    q.push(m);
+    if (q.length > QUEUE_MAX) q.shift();
+    queue.set(uid, q);
+
+    // ابعت إشعار FCM لما المستخدم مش متصل حالياً
+    sendFcmNotification(uid, m.from, m.text).catch(err => {
+      console.error('FCM error:', err.message);
+    });
   }
-  const q = queue.get(uid) || [];
-  q.push(m);
-  if (q.length > QUEUE_MAX) q.shift();
-  queue.set(uid, q);
 }
 
 function json(res, code, body) {
@@ -48,6 +170,31 @@ const server = http.createServer((req, res) => {
 
   if (req.headers['x-key'] !== SECRET) return json(res, 401, { error: 'unauthorized' });
 
+  // Register FCM token for a user
+  if (req.method === 'POST' && url.pathname === '/register-token') {
+    let body = '';
+    req.on('data', c => {
+      body += c;
+      if (body.length > 10000) req.destroy();
+    });
+    req.on('end', () => {
+      try {
+        const data = JSON.parse(body);
+        const uid = data.uid;
+        const token = data.token;
+        if (typeof uid !== 'string' || typeof token !== 'string' || !uid || !token) {
+          return json(res, 400, { error: 'bad body' });
+        }
+        tokens.set(uid, token);
+        console.log('TOKEN REGISTERED for uid', uid);
+        json(res, 200, { ok: true });
+      } catch (e) {
+        json(res, 400, { error: 'bad json' });
+      }
+    });
+    return;
+  }
+
   // Phone connects here and keeps the connection open
   if (req.method === 'GET' && url.pathname === '/events') {
     const uid = url.searchParams.get('uid');
@@ -65,14 +212,12 @@ const server = http.createServer((req, res) => {
     let set = clients.get(uid);
     if (!set) { set = new Set(); clients.set(uid, set); }
     set.add(res);
-    // drop the oldest connections (usually dead sockets) if too many
     while (set.size > MAX_CONN_PER_USER) {
       const oldest = set.values().next().value;
       set.delete(oldest);
       oldest.end();
     }
 
-    // deliver messages received while the user was offline
     const q = queue.get(uid);
     if (q) {
       const now = Date.now();
@@ -90,7 +235,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-    // The phone asks for messages it missed (called when the app opens)
+  // The phone asks for messages it missed (called when the app opens)
   if (req.method === 'GET' && url.pathname === '/pending') {
     const uid = url.searchParams.get('uid');
     if (!uid || uid.length > 128) return json(res, 400, { error: 'uid' });
