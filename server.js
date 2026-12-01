@@ -78,14 +78,11 @@ const server = http.createServer((req, res) => {
       queue.delete(uid);
     }
 
+        console.log('CONNECT', uid);
     const hb = setInterval(() => res.write(': ping\n\n'), 20000);
-    req.on('close', () => {
+    res.on('close', () => {
+      console.log('DISCONNECT', uid);
       clearInterval(hb);
-      const s = clients.get(uid);
-      if (s) { s.delete(res); if (!s.size) clients.delete(uid); }
-    });
-    return;
-  }
 
   // The sender's app posts here
   if (req.method === 'POST' && url.pathname === '/send') {
