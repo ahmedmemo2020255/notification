@@ -74,7 +74,7 @@ const server = http.createServer((req, res) => {
     const q = queue.get(uid);
     if (q) {
       const now = Date.now();
-      q.filter(m => now - m.ts < QUEUE_TTL).forEach(m => write(res, m));
+      q.filter(m => now - m.ts < QUEUE_TTL).forEach(m => write(res, { ...m, queued: true }));
       queue.delete(uid);
     }
 
