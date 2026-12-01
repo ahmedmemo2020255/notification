@@ -38,6 +38,7 @@ function json(res, code, body) {
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
+  console.log(req.method, url.pathname, url.searchParams.get('uid'), req.headers['x-key'] === SECRET ? 'KEY_OK' : 'BAD_KEY');
 
   // public health check (for uptime monitors)
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
