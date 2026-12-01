@@ -38,7 +38,8 @@ function json(res, code, body) {
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
-  console.log(req.method, url.pathname, url.searchParams.get('uid'), req.headers['x-key'] === SECRET ? 'KEY_OK' : 'BAD_KEY');
+  console.log(req.method, url.pathname, url.searchParams.get('uid'),
+    req.headers['x-key'] === SECRET ? 'KEY_OK' : 'BAD_KEY');
 
   // public health check (for uptime monitors)
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
@@ -59,6 +60,7 @@ const server = http.createServer((req, res) => {
       'X-Accel-Buffering': 'no'
     });
     res.write(': connected\n\n');
+    console.log('CONNECT', uid);
 
     let set = clients.get(uid);
     if (!set) { set = new Set(); clients.set(uid, set); }
@@ -74,15 +76,19 @@ const server = http.createServer((req, res) => {
     const q = queue.get(uid);
     if (q) {
       const now = Date.now();
-      q.filter(m => now - m.ts < QUEUE_TTL).forEach(m => write(res, { ...m, queued: true }));
+      q.filter(m => now - m.ts < QUEUE_TTL).forEach(m => write(res, Object.assign({}, m, { queued: true })));
       queue.delete(uid);
     }
 
-        console.log('CONNECT', uid);
     const hb = setInterval(() => res.write(': ping\n\n'), 20000);
     res.on('close', () => {
       console.log('DISCONNECT', uid);
       clearInterval(hb);
+      const s = clients.get(uid);
+      if (s) { s.delete(res); if (!s.size) clients.delete(uid); }
+    });
+    return;
+  }
 
   // The sender's app posts here
   if (req.method === 'POST' && url.pathname === '/send') {
@@ -93,12 +99,13 @@ const server = http.createServer((req, res) => {
     });
     req.on('end', () => {
       try {
-        const { to, from, text } = JSON.parse(body);
+        const data = JSON.parse(body);
+        const to = data.to, from = data.from, text = data.text;
         if (typeof to !== 'string' || typeof from !== 'string' || typeof text !== 'string' || !to || !from || !text) {
           return json(res, 400, { error: 'bad body' });
         }
         console.log('SEND from', from, 'to', to, 'online:', clients.has(to) ? clients.get(to).size : 0);
-        push(to, { from, text: text.slice(0, 500), ts: Date.now() });
+        push(to, { from: from, text: text.slice(0, 500), ts: Date.now() });
         json(res, 200, { ok: true });
       } catch (e) {
         json(res, 400, { error: 'bad json' });
